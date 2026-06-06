@@ -1,2 +1,2 @@
 # EMME
-ElectroMagnetic  Multi-model Eigensolver
+ElectroMagnetic Multi-model Eigensolver
