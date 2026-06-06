@@ -36,12 +36,15 @@ struct Parameters {
     double alpha;
     double water_bag_weight_vpara;
     double water_bag_weight_vperp;
+    double mass_ratio;
 
     // Additional member variables (if needed)
     double omega_s_i;    // Calculated in constructor
     double omega_s_e;    // Calculated in constructor
     double omega_d_bar;  // Calculated in constructor
     bool drift_center_transformation_switch;
+    bool kinetic_electron;
+    double electron_thermal_speed;
     virtual void parameterInit();
     virtual double g_integration_f(double eta) const;
     virtual double beta_1(double eta, double eta_p) const;

@@ -17,6 +17,7 @@ template <typename T>
 struct PIC_State {
     using value_type = T;
     using complex_type = std::complex<value_type>;
+    static constexpr complex_type imag_unit{0., 1.};
 
     struct Marker {
         value_type eta;
@@ -32,6 +33,12 @@ struct PIC_State {
     };
 
     struct MarkerExtra {
+        const bool is_electron;
+        const bool include_flr;
+        const value_type thermal_speed;
+        const value_type density_field_scale;
+        const value_type parallel_current_field_scale;
+        const value_type magnetic_drift_frequency_scale;
         const value_type velocity_dependence_of_magnetic_drift_frequency;
         const value_type diamagnetic_drift_frequency;
         value_type p_weight;
@@ -39,6 +46,7 @@ struct PIC_State {
         complex_type drift_center_pull_back_operator;
 
         MarkerExtra& operator=(const MarkerExtra& other) {
+            p_weight = other.p_weight;
             bessel_j0 = other.bessel_j0;
             drift_center_pull_back_operator =
                 other.drift_center_pull_back_operator;
@@ -63,15 +71,21 @@ struct PIC_State {
     PIC_State(const Parameters& para_input, std::size_t marker_num_per_cell)
         : para(para_input),
           cell_width(2 * para.length / para.npoints),
-          markers(initialize_marker(marker_num_per_cell * para.npoints)),
+          ion_marker_count(marker_num_per_cell * para.npoints),
+          electron_marker_count(para.kinetic_electron ? ion_marker_count : 0),
+          markers(initialize_marker()),
           marker_extras(initialize_marker_extras()),
+          flr_gamma0(cal_flr_gamma0()),
           quasi_neutrality_coef(cal_quasi_neutrality_coef()),
-          field(initialize_field(para.npoints)) {}
+          ampere_coef(cal_ampere_coef()),
+          delta_phi(initialize_field(para.npoints)),
+          delta_a_parallel(initialize_field(para.npoints)) {}
 
     PIC_State& operator=(const PIC_State& other) {
         markers = other.markers;
         marker_extras = other.marker_extras;
-        field = other.field;
+        delta_phi = other.delta_phi;
+        delta_a_parallel = other.delta_a_parallel;
         return *this;
     }
 
@@ -85,41 +99,73 @@ struct PIC_State {
         auto cal_velocity = [this, &vs](std::size_t begin, std::size_t end) {
             for (std::size_t i = begin; i < end; ++i) {
                 const auto& [eta, v_para, v_perp, weight] = markers[i];
+                const auto& [is_electron,
+                             include_flr,
+                             thermal_speed,
+                             density_field_scale,
+                             parallel_current_field_scale,
+                             magnetic_drift_frequency_scale,
+                             omega_dv,
+                             omega_st,
+                             p_weight,
+                             j0_cached,
+                             dc_pb_cached] = marker_extras[i];
 
-                const auto x_perp = v_perp / para.vt;
+                const auto x_perp = v_perp / thermal_speed;
                 const auto sb = std::sqrt(para.b_theta *
                                           (1. + std::pow(para.shat * eta, 2)));
-                const auto dj0 = -para.b_theta * para.shat * para.shat *
-                                 x_perp * eta *
-                                 std::cyl_bessel_j(1, x_perp * sb) / sb;
+                // Always compute j0 and dc_pb fresh here — do NOT read the
+                // cached values since put_velocity may be called before the
+                // first solve_field (i.e. the cache is still zero-initialized).
+                const auto j0 = include_flr
+                                     ? std::cyl_bessel_j(0, x_perp * sb)
+                                     : 1.0;
+                const auto dj0 = include_flr
+                                     ? -para.b_theta * para.shat * para.shat *
+                                           x_perp * eta *
+                                           std::cyl_bessel_j(1, x_perp * sb) /
+                                           sb
+                                     : 0.0;
+                const auto dc_pb = std::exp(complex_type{
+                    0.,
+                    -omega_d_integral(eta, v_para,
+                                      magnetic_drift_frequency_scale) *
+                        omega_dv});
 
                 const auto [cell_idx, cell_w] = locate(eta);
-                const auto nf = field.size();
-                const auto phi = (1. - cell_w) * field[cell_idx] +
-                                 cell_w * field[(cell_idx + 1) % nf];
-                const auto dphi =
-                    ((1. - cell_w) * (field[(cell_idx + 1) % nf] -
-                                      field[(cell_idx + nf - 1) % nf]) +
-                     cell_w * (field[(cell_idx + 2) % nf] - field[cell_idx])) /
-                    (2. * cell_width);
+                const auto phi = interpolate(delta_phi, cell_idx, cell_w);
+                const auto dphi = differentiate(delta_phi, cell_idx, cell_w);
+                const auto v_para_hat = v_para / para.vt;
 
-                const auto& [omega_dv, omega_st, p_weight, j0, dc_pb] =
-                    marker_extras[i];
+                complex_type chi = phi;
+                complex_type dchi = dphi;
+                if (is_electromagnetic()) {
+                    const auto delta_a_parallel_interp =
+                        interpolate(delta_a_parallel, cell_idx, cell_w);
+                    const auto d_delta_a_parallel =
+                        differentiate(delta_a_parallel, cell_idx, cell_w);
+                    chi -= v_para_hat * delta_a_parallel_interp;
+                    dchi -= v_para_hat * d_delta_a_parallel;
+                }
+
+                const auto omega_d_local =
+                    omega_d(eta, magnetic_drift_frequency_scale);
                 if (para.drift_center_transformation_switch) {
                     vs[i] =
                         p_weight * std::conj(dc_pb) *
-                        (complex_type{0., 1.} *
-                             ((omega_st - omega_d(eta) * omega_dv) * j0 * phi) -
-                         v_para / (para.q * para.R) * (j0 * dphi + dj0 * phi));
+                        (imag_unit *
+                             ((omega_st - omega_d_local * omega_dv) * j0 * chi) -
+                         v_para / (para.q * para.R) *
+                              (j0 * dchi + dj0 * chi));
                 } else {
                     vs[i] =
-                        -weight * omega_d(eta) * omega_dv *
-                            complex_type{0., 1.} +
-                        p_weight * (complex_type{0., 1.} *
-                                        ((omega_st - omega_d(eta) * omega_dv) *
-                                         j0 * phi) -
-                                    v_para / (para.q * para.R) *
-                                        (j0 * dphi + dj0 * phi));
+                        -weight * omega_d_local * omega_dv * imag_unit +
+                        p_weight *
+                            (imag_unit *
+                                 ((omega_st - omega_d_local * omega_dv) * j0 *
+                                   chi) -
+                             v_para / (para.q * para.R) *
+                                  (j0 * dchi + dj0 * chi));
                 }
             }
         };
@@ -160,7 +206,7 @@ struct PIC_State {
         value_type err{};
         value_type total{};
         // TODO: Find a better way to estimate error
-        for (std::size_t i = 0; i < field.size(); ++i) {
+        for (std::size_t i = 0; i < marker_num(); ++i) {
             err += std::real(velocity[i] * dt * std::conj(velocity[i] * dt));
             total +=
                 std::real(markers[i].weight * std::conj(markers[i].weight));
@@ -174,62 +220,132 @@ struct PIC_State {
 
     // diagnostic
 
-    const auto& current_field() const { return field; }
+    const auto& current_delta_phi() const { return delta_phi; }
+
+    auto output_field() const {
+        if (!is_electromagnetic()) { return delta_phi; }
+
+        field_type combined;
+        combined.reserve(delta_phi.size() + delta_a_parallel.size());
+        combined.insert(combined.end(), delta_phi.begin(), delta_phi.end());
+        combined.insert(combined.end(), delta_a_parallel.begin(),
+                        delta_a_parallel.end());
+        return combined;
+    }
 
    private:
-    auto initialize_marker(std::size_t n) {
+    auto initialize_marker() {
         marker_container_type initial_markers;
-        initial_markers.reserve(n);
+        initial_markers.reserve(ion_marker_count + electron_marker_count);
 
         auto&& gen = random_gen();
 
         std::uniform_real_distribution<value_type> uniform_eta(-para.length,
                                                                para.length);
-        std::uniform_real_distribution<value_type> uniform_w(0, 0.001);
-        std::normal_distribution<value_type> normal_vpara(
-            0, para.vt / std::sqrt(para.water_bag_weight_vpara));
-        std::normal_distribution<value_type> normal_vperp(
-            0, para.vt / std::sqrt(para.water_bag_weight_vperp));
-        std::chi_squared_distribution<value_type> chi(2);
+        std::normal_distribution<value_type> normal_w(0.0, 1.0e-8);
+        auto append_species_markers = [&](std::size_t count,
+                                          value_type thermal_speed) {
+            std::normal_distribution<value_type> normal_vpara(
+                0, thermal_speed / std::sqrt(para.water_bag_weight_vpara));
+            std::normal_distribution<value_type> normal_vperp(
+                0, thermal_speed / std::sqrt(para.water_bag_weight_vperp));
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                initial_markers.push_back(
+                    {.eta = uniform_eta(gen),
+                     .v_para = normal_vpara(gen),
+                     .v_perp = std::abs(normal_vperp(gen)),
+                     .weight = complex_type{normal_w(gen), normal_w(gen)}});
+            }
+        };
 
-        for (std::size_t idx = 0; idx < n; ++idx) {
-            initial_markers.push_back({.eta = uniform_eta(gen),
-                                       .v_para = normal_vpara(gen),
-                                       .v_perp = std::abs(normal_vperp(gen)),
-                                       .weight = uniform_w(gen)});
+        append_species_markers(ion_marker_count, para.vt);
+        if (para.kinetic_electron) {
+            append_species_markers(electron_marker_count,
+                                   para.electron_thermal_speed);
         }
 
         return initial_markers;
     }
+
+    void normalize_species_weights(extra_container_type& extras,
+                                   std::size_t begin,
+                                   std::size_t end) const {
+        value_type sum = 0;
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            sum += extras[idx].p_weight;
+        }
+
+        const auto normalization = 2 * para.length / sum;
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            extras[idx].p_weight *= normalization;
+        }
+    }
+
     auto initialize_marker_extras() {
         extra_container_type initial_extrasa;
         initial_extrasa.reserve(marker_num());
-        for (const auto& [eta, v_para, v_perp, weight] : markers) {
-            initial_extrasa.push_back(
-                {.velocity_dependence_of_magnetic_drift_frequency =
-                     (v_para * v_para + .5 * v_perp * v_perp) /
-                     (2. * para.vt * para.vt),
-                 .diamagnetic_drift_frequency =
-                     para.omega_s_i *
-                     (1. + para.eta_i * ((v_para * v_para + v_perp * v_perp) /
-                                             (2. * para.vt * para.vt) -
-                                         1.5)),
-                 // p_weight=Fm/g
-                 .p_weight = v_perp *
-                             std::exp(-(v_para * v_para *
-                                            (1 - para.water_bag_weight_vpara) +
-                                        v_perp * v_perp *
-                                            (1 - para.water_bag_weight_vperp)) /
-                                      (2 * para.vt * para.vt))});
+
+        auto append_species_extras = [&](std::size_t begin,
+                                         std::size_t end,
+                                         bool is_electron,
+                                         bool include_flr,
+                                         value_type thermal_speed,
+                                         value_type density_field_scale,
+                                         value_type parallel_current_field_scale,
+                                         value_type magnetic_drift_frequency_scale,
+                                         value_type diamagnetic_frequency_base,
+                                         value_type eta_gradient) {
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                const auto& [eta, v_para, v_perp, weight] = markers[idx];
+                initial_extrasa.push_back(
+                    {.is_electron = is_electron,
+                     .include_flr = include_flr,
+                     .thermal_speed = thermal_speed,
+                     .density_field_scale = density_field_scale,
+                     .parallel_current_field_scale =
+                         parallel_current_field_scale,
+                     .magnetic_drift_frequency_scale =
+                         magnetic_drift_frequency_scale,
+                     .velocity_dependence_of_magnetic_drift_frequency =
+                         (v_para * v_para + .5 * v_perp * v_perp) /
+                         (2. * thermal_speed * thermal_speed),
+                     .diamagnetic_drift_frequency =
+                         diamagnetic_frequency_base *
+                         (1. + eta_gradient *
+                                   ((v_para * v_para + v_perp * v_perp) /
+                                        (2. * thermal_speed * thermal_speed) -
+                                    1.5)),
+                     .p_weight =
+                         v_perp *
+                         std::exp(
+                             -(v_para * v_para *
+                                   (1 - para.water_bag_weight_vpara) +
+                               v_perp * v_perp *
+                                   (1 - para.water_bag_weight_vperp)) /
+                             (2 * thermal_speed * thermal_speed))});
+            }
+        };
+
+        append_species_extras(0, ion_marker_count, false, true, para.vt, 1.0,
+                              1.0, 1.0, para.omega_s_i, para.eta_i);
+        if (para.kinetic_electron) {
+            append_species_extras(ion_marker_count,
+                                  ion_marker_count + electron_marker_count,
+                                  true,
+                                  false,
+                                  para.electron_thermal_speed,
+                                  1.0 / para.tau,
+                                  para.vt /
+                                      (para.tau * para.electron_thermal_speed),
+                                  para.omega_s_e / para.omega_s_i,
+                                  para.omega_s_e,
+                                  para.eta_e);
         }
 
-        value_type sum = 0;
-        for (const auto& ele : initial_extrasa) { sum += ele.p_weight; }
-
-        auto inn = 2 * para.length / (sum);
-        for (auto& ele : initial_extrasa) {
-            // p_weight=Fm/g
-            ele.p_weight = ele.p_weight * inn;
+        normalize_species_weights(initial_extrasa, 0, ion_marker_count);
+        if (para.kinetic_electron) {
+            normalize_species_weights(initial_extrasa, ion_marker_count,
+                                      ion_marker_count + electron_marker_count);
         }
 
         return initial_extrasa;
@@ -250,38 +366,64 @@ struct PIC_State {
         constexpr std::size_t batch_count = 1 << 8;
         auto& thread_pool = DedicatedThreadPool<void>::get_instance();
 
-        const auto nf = field.size();
+        const auto nf = delta_phi.size();
         // buffer
         static std::vector<complex_type> buffer(batch_count * nf);
+        static std::vector<complex_type> parallel_current_buffer(batch_count * nf);
+        if (buffer.size() != batch_count * nf) { buffer.resize(batch_count * nf); }
+        if (parallel_current_buffer.size() != batch_count * nf) {
+            parallel_current_buffer.resize(batch_count * nf);
+        }
 
         // calculate density
         auto cal_density = [this](std::size_t begin, std::size_t end,
                                   std::size_t buffer_begin) {
-            for (std::size_t i = 0; i < field.size(); ++i) {
+            for (std::size_t i = 0; i < delta_phi.size(); ++i) {
                 buffer[buffer_begin + i] = 0;
+                parallel_current_buffer[buffer_begin + i] = 0;
             }
             for (std::size_t i = begin; i < end; ++i) {
                 const auto& [eta, v_para, v_perp, weight] = markers[i];
-                auto& [omega_dv, omega_st, p_weight, j0, dc_pb] =
-                    marker_extras[i];
+                auto& [is_electron,
+                       include_flr,
+                       thermal_speed,
+                       density_field_scale,
+                       parallel_current_field_scale,
+                       magnetic_drift_frequency_scale,
+                       omega_dv,
+                       omega_st,
+                       p_weight,
+                       j0,
+                       dc_pb] = marker_extras[i];
 
-                const auto x_perp = v_perp / para.vt;
+                const auto x_perp = v_perp / thermal_speed;
                 const auto sb = std::sqrt(para.b_theta *
                                           (1. + std::pow(para.shat * eta, 2)));
-                j0 = std::cyl_bessel_j(0, x_perp * sb);
+                j0 = include_flr ? std::cyl_bessel_j(0, x_perp * sb) : 1.0;
                 dc_pb = std::exp(complex_type{
-                    0., -omega_d_integral(eta, v_para) * omega_dv});
+                    0.,
+                    -omega_d_integral(eta, v_para,
+                                      magnetic_drift_frequency_scale) *
+                        omega_dv});
 
                 const auto den = para.drift_center_transformation_switch
                                      ? j0 * weight * dc_pb
                                      : j0 * weight;
+                const auto density_moment = density_field_scale * den;
+                const auto parallel_current_moment =
+                    parallel_current_field_scale * (v_para / para.vt) * den;
 
                 const auto [cell_idx, cell_w] = locate(eta);
 
                 // left grid point
-                buffer[buffer_begin + cell_idx] += den * (1. - cell_w);
-                buffer[buffer_begin + (cell_idx + 1) % field.size()] +=
-                    den * cell_w;
+                buffer[buffer_begin + cell_idx] += density_moment * (1. - cell_w);
+                parallel_current_buffer[buffer_begin + cell_idx] +=
+                    parallel_current_moment * (1. - cell_w);
+                buffer[buffer_begin + (cell_idx + 1) % delta_phi.size()] +=
+                    density_moment * cell_w;
+                parallel_current_buffer
+                    [buffer_begin + (cell_idx + 1) % delta_phi.size()] +=
+                    parallel_current_moment * cell_w;
             }
         };
 
@@ -336,19 +478,26 @@ struct PIC_State {
 
     res.back().get();
     for (std::size_t idx = 0; idx < nf; ++idx) {
-      field[idx] = buffer[idx] * quasi_neutrality_coef[idx];
+      delta_phi[idx] = buffer[idx] * quasi_neutrality_coef[idx];
     }
 #else
         for (auto& f : res) { f.get(); }
-        for (std::size_t idx = 0; idx < nf; ++idx) { field[idx] = 0; }
+        for (std::size_t idx = 0; idx < nf; ++idx) { delta_phi[idx] = 0; }
+        for (std::size_t idx = 0; idx < nf; ++idx) {
+            delta_a_parallel[idx] = 0;
+        }
         for (std::size_t i = 0; i < batch_count; ++i) {
             for (std::size_t idx = 0; idx < nf; ++idx) {
-                field[idx] += buffer[i * nf + idx];
+                delta_phi[idx] += buffer[i * nf + idx];
+                delta_a_parallel[idx] += parallel_current_buffer[i * nf + idx];
             }
         }
 
         for (std::size_t idx = 0; idx < nf; ++idx) {
-            field[idx] *= quasi_neutrality_coef[idx];
+            delta_phi[idx] *= quasi_neutrality_coef[idx];
+            if (is_electromagnetic()) {
+                delta_a_parallel[idx] *= ampere_coef[idx];
+            }
         }
 #endif
     }
@@ -358,36 +507,96 @@ struct PIC_State {
         return gen;
     }
 
-    inline auto omega_d(auto eta) const {
-        return para.omega_d_bar *
+    inline auto omega_d(auto eta, auto scale) const {
+        return scale * para.omega_d_bar *
                (std::cos(eta) + para.shat * eta * std::sin(eta));
     }
 
-    inline auto omega_d_integral(auto eta, auto v_para) const {
-        return (para.q * para.R / v_para) * para.omega_d_bar *
+    inline auto omega_d_integral(auto eta, auto v_para, auto scale) const {
+        return (para.q * para.R / v_para) * scale * para.omega_d_bar *
                (std::sin(eta) * (1. + para.shat) -
                 para.shat * eta * std::cos(eta));
     }
 
-    inline auto cal_quasi_neutrality_coef() const {
+    inline bool is_electromagnetic() const {
+        return std::fpclassify(para.beta_e) != FP_ZERO;
+    }
+
+    auto interpolate(const field_type& values,
+                     std::size_t cell_idx,
+                     value_type cell_w) const {
+        const auto nf = values.size();
+        return (1. - cell_w) * values[cell_idx] +
+               cell_w * values[(cell_idx + 1) % nf];
+    }
+
+    auto differentiate(const field_type& values,
+                       std::size_t cell_idx,
+                       value_type cell_w) const {
+        const auto nf = values.size();
+        return ((1. - cell_w) *
+                    (values[(cell_idx + 1) % nf] -
+                     values[(cell_idx + nf - 1) % nf]) +
+                cell_w * (values[(cell_idx + 2) % nf] - values[cell_idx])) /
+               (2. * cell_width);
+    }
+
+    inline auto cal_flr_gamma0() const {
         std::vector<value_type> gamma0(para.npoints);
-        for (std::size_t idx = 0; idx < quasi_neutrality_coef.size(); ++idx) {
+        for (std::size_t idx = 0; idx < gamma0.size(); ++idx) {
             const auto b =
                 para.b_theta *
                 (1. +
                  std::pow(para.shat * (idx * cell_width - para.length), 2));
             gamma0[idx] = std::cyl_bessel_i(0, b) * std::exp(-b);
-            // (1+\frac{1}{\tau}+\Gamma_0)\delta\phi = \delta n
+        }
+        return gamma0;
+    }
+
+    inline auto cal_quasi_neutrality_coef() const {
+        std::vector<value_type> gamma0(para.npoints);
+        for (std::size_t idx = 0; idx < gamma0.size(); ++idx) {
+            // Adiabatic-electron model:
+            //     (1 + 1/tau - Gamma0_i) delta_phi = delta_n_i
+            // Drift-kinetic-electron model:
+            //     (1 - Gamma0_i) delta_phi = delta_n_i + delta_n_e / tau
             // ---------------------------
             //             ||
             //             ||
             //          gamma0 now equals the inverse of this coefficient
             //          (with
             //              proper normalization)
-            gamma0[idx] =
-                1. / ((1. + 1. / para.tau - gamma0[idx]) * cell_width);
+            const auto coefficient =
+                para.kinetic_electron ? (1. - flr_gamma0[idx])
+                                      : (1. + 1. / para.tau - flr_gamma0[idx]);
+            gamma0[idx] = 1. / (coefficient * cell_width);
         }
         return gamma0;
+    }
+
+    inline auto cal_ampere_coef() const {
+        std::vector<value_type> coef(para.npoints);
+        if (!is_electromagnetic()) { return coef; }
+
+        // SI-normalized parallel Ampere law for the current ion-kinetic PIC
+        // model, with optional drift-kinetic electrons and no electron FLR:
+        //     k_perp^2 delta_A_parallel = mu0 delta_J_parallel
+        // with
+        //     delta_a_parallel = (e v_ti / T_i) delta_A_parallel,
+        //     beta_i = beta_e / tau,
+        // so that
+        //     (2 tau / beta_e) b_i delta_a_parallel
+        //       = int d^3v (v_parallel / v_ti)
+        //         [J0_i g_i + g_e / tau].
+        // There is no Gamma0 term in Ampere's law.
+        for (std::size_t idx = 0; idx < coef.size(); ++idx) {
+            const auto b =
+                para.b_theta *
+                (1. +
+                 std::pow(para.shat * (idx * cell_width - para.length), 2));
+            coef[idx] = 1. / (((2. * para.tau / para.beta_e) * b) * cell_width);
+        }
+        return coef;
     }
 
     inline auto bound(auto eta) {
@@ -397,10 +606,15 @@ struct PIC_State {
 
     const Parameters& para;
     const value_type cell_width;
+    const std::size_t ion_marker_count;
+    const std::size_t electron_marker_count;
     marker_container_type markers;
     extra_container_type marker_extras;
+    const std::vector<value_type> flr_gamma0;
     const std::vector<value_type> quasi_neutrality_coef;
-    field_type field;
+    const std::vector<value_type> ampere_coef;
+    field_type delta_phi;
+    field_type delta_a_parallel;
 };
 
 template <typename T>

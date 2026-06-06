@@ -28,6 +28,8 @@
   "iteration_method": "TraceSecant",
   "water_bag_weight_vpara": 1.0,
   "water_bag_weight_vperp": 1.0,
+  "kinetic_electron": true,
+  "mass_ratio": 1836.0,
   "step_number": 180,
   "time_step": 0.25,
   "marker_per_cell":1024,

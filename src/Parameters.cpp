@@ -59,11 +59,18 @@ Parameters::Parameters(const util::json::Value& input)
             ((1 + eta_e) + 1 / tau * (1 + eta_i))),
       water_bag_weight_vpara(input.at("water_bag_weight_vpara")),
       water_bag_weight_vperp(input.at("water_bag_weight_vperp")),
+      mass_ratio(input.as_object().contains("mass_ratio")
+                     ? input.at("mass_ratio").as_number<double>()
+                     : 1836.0),
       omega_s_i(-(std::sqrt(b_theta) * vt) / (epsilon_n * R)),
       omega_s_e(-tau * omega_s_i),
       omega_d_bar(2.0 * epsilon_n * omega_s_i * omega_d_coeff),
       drift_center_transformation_switch(
-          input.at("drift_center_transformation_switch").as_boolean()) {}
+          input.at("drift_center_transformation_switch").as_boolean()),
+      kinetic_electron(input.as_object().contains("kinetic_electron")
+                           ? input.at("kinetic_electron").as_boolean()
+                           : false),
+      electron_thermal_speed(vt * std::sqrt(tau * mass_ratio)) {}
 
 void Parameters::parameterInit() {
     alpha = q * q * R * beta_e / (epsilon_n * R) *
@@ -71,6 +78,7 @@ void Parameters::parameterInit() {
     omega_s_i = -(std::sqrt(b_theta) * vt) / (epsilon_n * R);
     omega_s_e = -tau * omega_s_i;
     omega_d_bar = 2.0 * epsilon_n * omega_s_i * omega_d_coeff;
+    electron_thermal_speed = vt * std::sqrt(tau * mass_ratio);
 };
 
 double Parameters::g_integration_f(double eta) const {

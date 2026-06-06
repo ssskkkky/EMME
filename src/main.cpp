@@ -102,22 +102,27 @@ auto solve_once_pic(const auto& input,
 
         // diagnostics
         timer.start_timing("Diagnostics");
-        const auto& current_field = state.current_field();
+        const auto current_field = state.output_field();
+        const auto diagnostic_field = state.current_delta_phi();
         const auto nf = current_field.size();
         eigen_matrix_file.write(
             reinterpret_cast<const char*>(current_field.data()),
             sizeof(current_field[0]) * nf);
 
         auto [real, imag, norm] = std::accumulate(
-            current_field.begin(), current_field.end(), std::array<double, 3>{},
+            diagnostic_field.begin(), diagnostic_field.end(),
+            std::array<double, 3>{},
             [](auto acc, const auto& val) {
                 return std::array{acc[0] + std::real(val),
                                   acc[1] + std::imag(val),
                                   acc[2] + std::real(val * std::conj(val))};
             });
-        stats.push_back({real / nf, imag / nf, std::sqrt(norm / nf)});
+        const auto diagnostic_size = diagnostic_field.size();
+        stats.push_back({real / diagnostic_size, imag / diagnostic_size,
+                         std::sqrt(norm / diagnostic_size)});
         std::cout << "        " << idx + 1 << '/' << nt
-                  << " phi[0]: " << current_field[nf / 2] << '\n';
+                  << " phi[0]: "
+                  << diagnostic_field[diagnostic_size / 2] << '\n';
         timer.pause_timing("Diagnostics");
     }
 
@@ -131,7 +136,7 @@ auto solve_once_pic(const auto& input,
     eva[1] = eigen_value.imag();
 
     single_result["eigenvector"] =
-        Value::create_typed_array(state.current_field());
+        Value::create_typed_array(state.output_field());
 
     return single_result;
 }
@@ -244,6 +249,15 @@ int main() {
     result["result"] = Value::create_object();
     auto& result_object = result["result"].as_object();
 
+    auto attach_eigen_matrix_path = [](auto& single_result,
+                                       const auto& eigen_matrix_file,
+                                       const std::string& file_name) {
+        single_result["eigenMatrix"] =
+            eigen_matrix_file
+                ? file_name
+                : "Can not open '" + file_name + "' for write.";
+    };
+
     if (scan_config.empty()) {
         // Do not need to scan any parameter
         auto result_unit = Value::create_object();
@@ -256,8 +270,11 @@ int main() {
         std::ofstream eigen_matrix_file(eigen_matrix_file_name,
                                         std::ios::binary);
 
-        scan_result_array.as_array().push_back(
-            invoke_solver(input_all, omega_initial_guess, eigen_matrix_file));
+        auto single_result =
+            invoke_solver(input_all, omega_initial_guess, eigen_matrix_file);
+        attach_eigen_matrix_path(single_result, eigen_matrix_file,
+                                 eigen_matrix_file_name);
+        scan_result_array.as_array().push_back(std::move(single_result));
         result_object["(None)"] = std::move(result_unit);
     } else {
         auto omega = omega_initial_guess;
@@ -300,11 +317,8 @@ int main() {
                 try {
                     auto single_result =
                         invoke_solver(input, omega, eigen_matrix_file);
-                    single_result["eigenMatrix"] =
-                        eigen_matrix_file
-                            ? eigen_matrix_file_name
-                            : "Can not open '" + eigen_matrix_file_name +
-                                  "' for write.";
+                    attach_eigen_matrix_path(single_result, eigen_matrix_file,
+                                             eigen_matrix_file_name);
                     single_result["scan_value"] = scan_value;
                     scan_result_array.as_array().push_back(
                         std::move(single_result));
