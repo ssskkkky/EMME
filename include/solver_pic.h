@@ -1,7 +1,9 @@
 #ifndef SOLVER_PIC_H
 #define SOLVER_PIC_H
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <iostream>
 #include <random>
@@ -43,11 +45,13 @@ struct PIC_State {
         const value_type diamagnetic_drift_frequency;
         value_type p_weight;
         value_type bessel_j0;
+        value_type bessel_dj0;
         complex_type drift_center_pull_back_operator;
 
         MarkerExtra& operator=(const MarkerExtra& other) {
             p_weight = other.p_weight;
             bessel_j0 = other.bessel_j0;
+            bessel_dj0 = other.bessel_dj0;
             drift_center_pull_back_operator =
                 other.drift_center_pull_back_operator;
             return *this;
@@ -71,6 +75,9 @@ struct PIC_State {
     PIC_State(const Parameters& para_input, std::size_t marker_num_per_cell)
         : para(para_input),
           cell_width(2 * para.length / para.npoints),
+          inv_qR(1. / (para.q * para.R)),
+          inv_vt(1. / para.vt),
+          flr_dj0_prefactor(-para.b_theta * para.shat * para.shat),
           ion_marker_count(marker_num_per_cell * para.npoints),
           electron_marker_count(para.kinetic_electron ? ion_marker_count : 0),
           markers(initialize_marker()),
@@ -86,6 +93,7 @@ struct PIC_State {
         marker_extras = other.marker_extras;
         delta_phi = other.delta_phi;
         delta_a_parallel = other.delta_a_parallel;
+        marker_cache_valid = other.marker_cache_valid;
         return *this;
     }
 
@@ -95,6 +103,10 @@ struct PIC_State {
 
     void put_velocity(velocity_type& vs) const {
         auto& thread_pool = DedicatedThreadPool<void>::get_instance();
+        const auto thread_count =
+            std::max<std::size_t>(1, thread_pool.thread_num());
+        const auto task_count =
+            std::max<std::size_t>(1, std::min(marker_num(), thread_count * 8));
 
         auto cal_velocity = [this, &vs](std::size_t begin, std::size_t end) {
             for (std::size_t i = begin; i < end; ++i) {
@@ -109,33 +121,29 @@ struct PIC_State {
                              omega_st,
                              p_weight,
                              j0_cached,
+                             dj0_cached,
                              dc_pb_cached] = marker_extras[i];
 
                 const auto x_perp = v_perp / thermal_speed;
-                const auto sb = std::sqrt(para.b_theta *
-                                          (1. + std::pow(para.shat * eta, 2)));
-                // Always compute j0 and dc_pb fresh here — do NOT read the
-                // cached values since put_velocity may be called before the
-                // first solve_field (i.e. the cache is still zero-initialized).
-                const auto j0 = include_flr
-                                     ? std::cyl_bessel_j(0, x_perp * sb)
-                                     : 1.0;
+                const auto shat_eta = para.shat * eta;
+                const auto sb =
+                    std::sqrt(para.b_theta * (1. + shat_eta * shat_eta));
+                const auto j0 = marker_cache_valid
+                                    ? j0_cached
+                                    : (include_flr ? bessel_j0(x_perp * sb)
+                                                   : 1.0);
                 const auto dj0 = include_flr
-                                     ? -para.b_theta * para.shat * para.shat *
-                                           x_perp * eta *
-                                           std::cyl_bessel_j(1, x_perp * sb) /
-                                           sb
+                                     ? (marker_cache_valid
+                                            ? dj0_cached
+                                            : flr_dj0_prefactor * x_perp * eta *
+                                                  bessel_j1(x_perp * sb) /
+                                                  sb)
                                      : 0.0;
-                const auto dc_pb = std::exp(complex_type{
-                    0.,
-                    -omega_d_integral(eta, v_para,
-                                      magnetic_drift_frequency_scale) *
-                        omega_dv});
 
                 const auto [cell_idx, cell_w] = locate(eta);
                 const auto phi = interpolate(delta_phi, cell_idx, cell_w);
                 const auto dphi = differentiate(delta_phi, cell_idx, cell_w);
-                const auto v_para_hat = v_para / para.vt;
+                const auto v_para_hat = v_para * inv_vt;
 
                 complex_type chi = phi;
                 complex_type dchi = dphi;
@@ -151,36 +159,51 @@ struct PIC_State {
                 const auto omega_d_local =
                     omega_d(eta, magnetic_drift_frequency_scale);
                 if (para.drift_center_transformation_switch) {
+                    const auto dc_pb = marker_cache_valid
+                                           ? dc_pb_cached
+                                           : std::exp(complex_type{
+                                                 0.,
+                                                 -omega_d_integral(
+                                                     eta, v_para,
+                                                     magnetic_drift_frequency_scale) *
+                                                     omega_dv});
                     vs[i] =
                         p_weight * std::conj(dc_pb) *
                         (imag_unit *
                              ((omega_st - omega_d_local * omega_dv) * j0 * chi) -
-                         v_para / (para.q * para.R) *
-                              (j0 * dchi + dj0 * chi));
+                         v_para * inv_qR *
+                               (j0 * dchi + dj0 * chi));
                 } else {
                     vs[i] =
                         -weight * omega_d_local * omega_dv * imag_unit +
                         p_weight *
                             (imag_unit *
                                  ((omega_st - omega_d_local * omega_dv) * j0 *
-                                   chi) -
-                             v_para / (para.q * para.R) *
-                                  (j0 * dchi + dj0 * chi));
+                                    chi) -
+                             v_para * inv_qR *
+                                   (j0 * dchi + dj0 * chi));
                 }
             }
         };
 
         auto& timer = Timer::get_timer();
         timer.start_timing("Particle Pushing");
-        constexpr std::size_t block_size = 512;
         std::vector<std::future<void>> res;
-        for (std::size_t i = 0; i < marker_num() / block_size; ++i) {
+        res.reserve(task_count > 0 ? task_count - 1 : 0);
+        const auto block_size = marker_num() / task_count;
+        const auto remain_size = marker_num() % task_count;
+        for (std::size_t i = 0; i + 1 < task_count; ++i) {
             res.push_back(thread_pool.queue_task([&, i]() {
-                cal_velocity(i * block_size, (i + 1) * block_size);
+                cal_velocity(i * block_size + (i < remain_size ? i : remain_size),
+                             (i + 1) * block_size +
+                                 (i < remain_size ? i + 1 : remain_size));
             }));
         }
 
-        cal_velocity(marker_num() / block_size * block_size, marker_num());
+        cal_velocity((task_count - 1) * block_size +
+                         (task_count - 1 < remain_size ? task_count - 1
+                                                       : remain_size),
+                     marker_num());
         for (auto& f : res) { f.get(); }
         timer.pause_timing("Particle Pushing");
     }
@@ -191,7 +214,7 @@ struct PIC_State {
         timer.start_timing("Particle Pushing");
         for (std::size_t i = 0; i < marker_num(); ++i) {
             auto& eta = markers[i].eta;
-            eta = bound(eta + markers[i].v_para * dt / (para.q * para.R));
+            eta = bound(eta + markers[i].v_para * dt * inv_qR);
             markers[i].weight += velocity[i] * dt;
         }
         timer.pause_timing("Particle Pushing");
@@ -309,20 +332,23 @@ struct PIC_State {
                      .velocity_dependence_of_magnetic_drift_frequency =
                          (v_para * v_para + .5 * v_perp * v_perp) /
                          (2. * thermal_speed * thermal_speed),
-                     .diamagnetic_drift_frequency =
-                         diamagnetic_frequency_base *
-                         (1. + eta_gradient *
-                                   ((v_para * v_para + v_perp * v_perp) /
-                                        (2. * thermal_speed * thermal_speed) -
-                                    1.5)),
-                     .p_weight =
-                         v_perp *
-                         std::exp(
-                             -(v_para * v_para *
-                                   (1 - para.water_bag_weight_vpara) +
-                               v_perp * v_perp *
-                                   (1 - para.water_bag_weight_vperp)) /
-                             (2 * thermal_speed * thermal_speed))});
+                      .diamagnetic_drift_frequency =
+                          diamagnetic_frequency_base *
+                          (1. + eta_gradient *
+                                    ((v_para * v_para + v_perp * v_perp) /
+                                         (2. * thermal_speed * thermal_speed) -
+                                     1.5)),
+                      .p_weight =
+                          v_perp *
+                          std::exp(
+                              -(v_para * v_para *
+                                    (1 - para.water_bag_weight_vpara) +
+                                v_perp * v_perp *
+                                    (1 - para.water_bag_weight_vperp)) /
+                              (2 * thermal_speed * thermal_speed)),
+                      .bessel_j0 = 0,
+                      .bessel_dj0 = 0,
+                      .drift_center_pull_back_operator = {0, 0}});
             }
         };
 
@@ -363,8 +389,11 @@ struct PIC_State {
     }
 
     void solve_field() {
-        constexpr std::size_t batch_count = 1 << 8;
         auto& thread_pool = DedicatedThreadPool<void>::get_instance();
+        const auto thread_count =
+            std::max<std::size_t>(1, thread_pool.thread_num());
+        const auto batch_count =
+            std::max<std::size_t>(1, std::min(marker_num(), thread_count * 2));
 
         const auto nf = delta_phi.size();
         // buffer
@@ -378,10 +407,10 @@ struct PIC_State {
         // calculate density
         auto cal_density = [this](std::size_t begin, std::size_t end,
                                   std::size_t buffer_begin) {
-            for (std::size_t i = 0; i < delta_phi.size(); ++i) {
-                buffer[buffer_begin + i] = 0;
-                parallel_current_buffer[buffer_begin + i] = 0;
-            }
+            std::fill_n(buffer.begin() + buffer_begin, delta_phi.size(),
+                        complex_type{});
+            std::fill_n(parallel_current_buffer.begin() + buffer_begin,
+                        delta_phi.size(), complex_type{});
             for (std::size_t i = begin; i < end; ++i) {
                 const auto& [eta, v_para, v_perp, weight] = markers[i];
                 auto& [is_electron,
@@ -394,31 +423,39 @@ struct PIC_State {
                        omega_st,
                        p_weight,
                        j0,
+                       dj0,
                        dc_pb] = marker_extras[i];
 
                 const auto x_perp = v_perp / thermal_speed;
-                const auto sb = std::sqrt(para.b_theta *
-                                          (1. + std::pow(para.shat * eta, 2)));
-                j0 = include_flr ? std::cyl_bessel_j(0, x_perp * sb) : 1.0;
-                dc_pb = std::exp(complex_type{
-                    0.,
-                    -omega_d_integral(eta, v_para,
-                                      magnetic_drift_frequency_scale) *
-                        omega_dv});
+                const auto shat_eta = para.shat * eta;
+                const auto sb =
+                    std::sqrt(para.b_theta * (1. + shat_eta * shat_eta));
+                j0 = include_flr ? bessel_j0(x_perp * sb) : 1.0;
+                dj0 = include_flr ? flr_dj0_prefactor * x_perp * eta *
+                                        bessel_j1(x_perp * sb) / sb
+                                  : 0.0;
+                if (para.drift_center_transformation_switch) {
+                    dc_pb = std::exp(complex_type{
+                        0.,
+                        -omega_d_integral(eta, v_para,
+                                          magnetic_drift_frequency_scale) *
+                            omega_dv});
+                }
 
                 const auto den = para.drift_center_transformation_switch
                                      ? j0 * weight * dc_pb
                                      : j0 * weight;
                 const auto density_moment = density_field_scale * den;
                 const auto parallel_current_moment =
-                    parallel_current_field_scale * (v_para / para.vt) * den;
+                    parallel_current_field_scale * (v_para * inv_vt) * den;
 
                 const auto [cell_idx, cell_w] = locate(eta);
+                const auto left_weight = 1. - cell_w;
 
                 // left grid point
-                buffer[buffer_begin + cell_idx] += density_moment * (1. - cell_w);
+                buffer[buffer_begin + cell_idx] += density_moment * left_weight;
                 parallel_current_buffer[buffer_begin + cell_idx] +=
-                    parallel_current_moment * (1. - cell_w);
+                    parallel_current_moment * left_weight;
                 buffer[buffer_begin + (cell_idx + 1) % delta_phi.size()] +=
                     density_moment * cell_w;
                 parallel_current_buffer
@@ -428,9 +465,10 @@ struct PIC_State {
         };
 
         std::vector<std::future<void>> res;
+        res.reserve(batch_count > 0 ? batch_count - 1 : 0);
         const auto batch_size = marker_num() / batch_count;
         const auto remain_size = marker_num() % batch_count;
-        for (std::size_t i = 0; i < batch_count; ++i) {
+        for (std::size_t i = 0; i + 1 < batch_count; ++i) {
             res.push_back(thread_pool.queue_task([&, i]() {
                 cal_density(
                     i * batch_size + (i < remain_size ? i : remain_size),
@@ -439,6 +477,10 @@ struct PIC_State {
                     i * nf);
             }));
         }
+        cal_density((batch_count - 1) * batch_size +
+                        (batch_count - 1 < remain_size ? batch_count - 1
+                                                       : remain_size),
+                    marker_num(), (batch_count - 1) * nf);
 #if 0
     constexpr std::size_t reduce_size =
       4;  // batch_count should be a power of this number
@@ -499,6 +541,7 @@ struct PIC_State {
                 delta_a_parallel[idx] *= ampere_coef[idx];
             }
         }
+        marker_cache_valid = true;
 #endif
     }
 
@@ -506,6 +549,10 @@ struct PIC_State {
         static std::mt19937 gen{std::random_device{}()};
         return gen;
     }
+
+    static value_type bessel_j0(value_type x) { return ::j0(x); }
+
+    static value_type bessel_j1(value_type x) { return ::j1(x); }
 
     inline auto omega_d(auto eta, auto scale) const {
         return scale * para.omega_d_bar *
@@ -606,6 +653,9 @@ struct PIC_State {
 
     const Parameters& para;
     const value_type cell_width;
+    const value_type inv_qR;
+    const value_type inv_vt;
+    const value_type flr_dj0_prefactor;
     const std::size_t ion_marker_count;
     const std::size_t electron_marker_count;
     marker_container_type markers;
@@ -615,6 +665,7 @@ struct PIC_State {
     const std::vector<value_type> ampere_coef;
     field_type delta_phi;
     field_type delta_a_parallel;
+    bool marker_cache_valid = false;
 };
 
 template <typename T>

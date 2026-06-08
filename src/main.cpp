@@ -92,6 +92,10 @@ auto solve_once_pic(const auto& input,
 
     const std::size_t nt = input.at("step_number");
     const double dt = input.at("time_step");
+    const std::size_t history_output_interval =
+        input.as_object().contains("history_output_interval")
+            ? std::max<std::size_t>(1, input.at("history_output_interval"))
+            : 1;
 
     std::vector<std::array<double, 3>> stats;
     stats.reserve(nt);
@@ -105,9 +109,13 @@ auto solve_once_pic(const auto& input,
         const auto current_field = state.output_field();
         const auto diagnostic_field = state.current_delta_phi();
         const auto nf = current_field.size();
-        eigen_matrix_file.write(
-            reinterpret_cast<const char*>(current_field.data()),
-            sizeof(current_field[0]) * nf);
+        const bool write_history =
+            (idx % history_output_interval == 0) || (idx + 1 == nt);
+        if (write_history) {
+            eigen_matrix_file.write(
+                reinterpret_cast<const char*>(current_field.data()),
+                sizeof(current_field[0]) * nf);
+        }
 
         auto [real, imag, norm] = std::accumulate(
             diagnostic_field.begin(), diagnostic_field.end(),
@@ -120,9 +128,11 @@ auto solve_once_pic(const auto& input,
         const auto diagnostic_size = diagnostic_field.size();
         stats.push_back({real / diagnostic_size, imag / diagnostic_size,
                          std::sqrt(norm / diagnostic_size)});
-        std::cout << "        " << idx + 1 << '/' << nt
-                  << " phi[0]: "
-                  << diagnostic_field[diagnostic_size / 2] << '\n';
+        if (write_history) {
+            std::cout << "        " << idx + 1 << '/' << nt
+                      << " phi[0]: "
+                      << diagnostic_field[diagnostic_size / 2] << '\n';
+        }
         timer.pause_timing("Diagnostics");
     }
 

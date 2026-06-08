@@ -32,6 +32,7 @@
   "mass_ratio": 1836.0,
   "step_number": 180,
   "time_step": 0.25,
+  "history_output_interval": 1,
   "marker_per_cell":1024,
   "drift_center_transformation_switch":true,
   "_comment on integration_starat_points": "Should be 15 or 31 for now",
