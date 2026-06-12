@@ -436,11 +436,14 @@ class EigenSolver {
         std::vector<std::future<void>> res;
 #endif
 
+        const auto electrostatic_diag =
+            para.kinetic_electron ? 1.0 : (1.0 + 1.0 / para.tau);
+
         if (std::fpclassify(para.beta_e) == FP_ZERO) {
             for (unsigned int i = 0; i < grid_info.npoints; i++) {
                 for (unsigned int j = i; j < grid_info.npoints; j++) {
                     if (i == j) {
-                        mat(i, j) = (1.0 + 1.0 / para.tau);
+                        mat(i, j) = electrostatic_diag;
                     } else {
 #ifdef MULTI_THREAD
                         res.push_back(thread_pool.queue_task([&, i, j]() {
@@ -462,7 +465,7 @@ class EigenSolver {
             for (unsigned int i = 0; i < grid_info.npoints; i++) {
                 for (unsigned int j = i; j < grid_info.npoints; j++) {
                     if (i == j) {
-                        mat(i, j) = (1.0 + 1.0 / para.tau);
+                        mat(i, j) = electrostatic_diag;
                         mat(i, j + grid_info.npoints) = 0.0;
                         mat(i + grid_info.npoints, j) = 0.0;
                         mat(i + grid_info.npoints, j + grid_info.npoints) =

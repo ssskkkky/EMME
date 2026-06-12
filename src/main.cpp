@@ -97,8 +97,10 @@ auto solve_once_pic(const auto& input,
             ? std::max<std::size_t>(1, input.at("history_output_interval"))
             : 1;
 
-    std::vector<std::array<double, 3>> stats;
-    stats.reserve(nt);
+    std::vector<std::complex<double>> diagnostics;
+    diagnostics.reserve(nt);
+    std::vector<std::complex<double>> diagnostic_reference;
+    double diagnostic_reference_norm{};
 
     timer.pause_timing("Initial");
     for (std::size_t idx = 0; idx < nt; ++idx) {
@@ -117,27 +119,36 @@ auto solve_once_pic(const auto& input,
                 sizeof(current_field[0]) * nf);
         }
 
-        auto [real, imag, norm] = std::accumulate(
-            diagnostic_field.begin(), diagnostic_field.end(),
-            std::array<double, 3>{},
-            [](auto acc, const auto& val) {
-                return std::array{acc[0] + std::real(val),
-                                  acc[1] + std::imag(val),
-                                  acc[2] + std::real(val * std::conj(val))};
-            });
-        const auto diagnostic_size = diagnostic_field.size();
-        stats.push_back({real / diagnostic_size, imag / diagnostic_size,
-                         std::sqrt(norm / diagnostic_size)});
+        if (diagnostic_reference.empty()) {
+            diagnostic_reference = diagnostic_field;
+            diagnostic_reference_norm = std::accumulate(
+                diagnostic_reference.begin(), diagnostic_reference.end(), 0.0,
+                [](double acc, const auto& val) {
+                    return acc + std::real(val * std::conj(val));
+                });
+        }
+        std::complex<double> diagnostic_value{};
+        if (diagnostic_reference_norm > 0) {
+            diagnostic_value = std::inner_product(
+                                   diagnostic_field.begin(), diagnostic_field.end(),
+                                   diagnostic_reference.begin(),
+                                   std::complex<double>{}, std::plus<>{},
+                                   [](const auto& lhs, const auto& rhs) {
+                                       return lhs * std::conj(rhs);
+                                   }) /
+                               diagnostic_reference_norm;
+        }
+        diagnostics.push_back(diagnostic_value);
         if (write_history) {
             std::cout << "        " << idx + 1 << '/' << nt
-                      << " phi[0]: "
-                      << diagnostic_field[diagnostic_size / 2] << '\n';
+                      << " diag: "
+                      << diagnostic_value << std::endl;
         }
         timer.pause_timing("Diagnostics");
     }
 
-    auto eigen_value = util::calculate_omega(stats, dt);
-    std::cout << "        Eigenvalue: " << eigen_value << '\n';
+    auto eigen_value = util::calculate_omega(diagnostics, dt);
+    std::cout << "        Eigenvalue: " << eigen_value << std::endl;
 
     auto single_result = Value::create_object();
     auto& eva = single_result["eigenvalue"] = Value::create_array(2);
@@ -300,7 +311,7 @@ int main() {
 
             auto& scan_result_array = result_unit["scan_result"] =
                 Value::create_array();
-            std::cout << "\nScanning " << key << '\n';
+            std::cout << "\nScanning " << key << std::endl;
             while (cont) {
                 input[key] = scan_value;
                 scan_value_array.as_array().push_back(scan_value);
@@ -317,7 +328,7 @@ int main() {
                     }
                 }
 
-                std::cout << "    " << key << ":" << scan_value << '\n';
+                std::cout << "    " << key << ":" << scan_value << std::endl;
 
                 auto eigen_matrix_file_name = "eigenMatrics/" + key + "Eq" +
                                               std::to_string(scan_value) +

@@ -158,6 +158,7 @@ struct PIC_State {
 
                 const auto omega_d_local =
                     omega_d(eta, magnetic_drift_frequency_scale);
+                const auto field_scale = is_electron ? -1. / para.tau : 1.0;
                 if (para.drift_center_transformation_switch) {
                     const auto dc_pb = marker_cache_valid
                                            ? dc_pb_cached
@@ -170,18 +171,21 @@ struct PIC_State {
                     vs[i] =
                         p_weight * std::conj(dc_pb) *
                         (imag_unit *
-                             ((omega_st - omega_d_local * omega_dv) * j0 * chi) -
+                             ((omega_st - omega_d_local * omega_dv) * j0 *
+                              (field_scale * chi)) -
                          v_para * inv_qR *
-                               (j0 * dchi + dj0 * chi));
+                               (j0 * (field_scale * dchi) +
+                                dj0 * (field_scale * chi)));
                 } else {
                     vs[i] =
                         -weight * omega_d_local * omega_dv * imag_unit +
                         p_weight *
                             (imag_unit *
                                  ((omega_st - omega_d_local * omega_dv) * j0 *
-                                    chi) -
+                                    (field_scale * chi)) -
                              v_para * inv_qR *
-                                   (j0 * dchi + dj0 * chi));
+                                   (j0 * (field_scale * dchi) +
+                                    dj0 * (field_scale * chi)));
                 }
             }
         };
@@ -360,9 +364,8 @@ struct PIC_State {
                                   true,
                                   false,
                                   para.electron_thermal_speed,
-                                  1.0 / para.tau,
-                                  para.vt /
-                                      (para.tau * para.electron_thermal_speed),
+                                  1.0,
+                                  1.0,
                                   para.omega_s_e / para.omega_s_i,
                                   para.omega_s_e,
                                   para.eta_e);
@@ -445,9 +448,11 @@ struct PIC_State {
                 const auto den = para.drift_center_transformation_switch
                                      ? j0 * weight * dc_pb
                                      : j0 * weight;
-                const auto density_moment = density_field_scale * den;
+                const auto density_moment =
+                    (is_electron ? -1.0 : 1.0) * density_field_scale * den;
                 const auto parallel_current_moment =
-                    parallel_current_field_scale * (v_para * inv_vt) * den;
+                    (is_electron ? -1.0 : 1.0) * parallel_current_field_scale *
+                    (v_para * inv_vt) * den;
 
                 const auto [cell_idx, cell_w] = locate(eta);
                 const auto left_weight = 1. - cell_w;
@@ -555,14 +560,12 @@ struct PIC_State {
     static value_type bessel_j1(value_type x) { return ::j1(x); }
 
     inline auto omega_d(auto eta, auto scale) const {
-        return scale * para.omega_d_bar *
-               (std::cos(eta) + para.shat * eta * std::sin(eta));
+        return scale * para.omega_d_bar * para.g_function(eta);
     }
 
     inline auto omega_d_integral(auto eta, auto v_para, auto scale) const {
         return (para.q * para.R / v_para) * scale * para.omega_d_bar *
-               (std::sin(eta) * (1. + para.shat) -
-                para.shat * eta * std::cos(eta));
+               para.g_integration_f(eta);
     }
 
     inline bool is_electromagnetic() const {
@@ -606,7 +609,7 @@ struct PIC_State {
             // Adiabatic-electron model:
             //     (1 + 1/tau - Gamma0_i) delta_phi = delta_n_i
             // Drift-kinetic-electron model:
-            //     (1 - Gamma0_i) delta_phi = delta_n_i + delta_n_e / tau
+            //     (1 - Gamma0_i) delta_phi = delta_n_i - delta_n_e
             // ---------------------------
             //             ||
             //             ||
@@ -625,23 +628,20 @@ struct PIC_State {
         std::vector<value_type> coef(para.npoints);
         if (!is_electromagnetic()) { return coef; }
 
-        // SI-normalized parallel Ampere law for the current ion-kinetic PIC
-        // model, with optional drift-kinetic electrons and no electron FLR:
-        //     k_perp^2 delta_A_parallel = mu0 delta_J_parallel
-        // with
-        //     delta_a_parallel = (e v_ti / T_i) delta_A_parallel,
-        //     beta_i = beta_e / tau,
-        // so that
-        //     (2 tau / beta_e) b_i delta_a_parallel
-        //       = int d^3v (v_parallel / v_ti)
-        //         [J0_i g_i + g_e / tau].
-        // There is no Gamma0 term in Ampere's law.
+        // SI-normalized parallel Ampere law for shifted d_j weights with
+        // drift-kinetic electrons (Gamma0_e = 1):
+        //     [(2 tau / beta_e) b_i + (m_i / m_e + Gamma0_i)] a_parallel
+        //       = U_i^K - U_e^K.
+        // Use Parameters::bi here so the electromagnetic solve includes the
+        // same theta/alpha geometry as the eigen solver; alpha is beta-dependent
+        // and cannot be dropped.
         for (std::size_t idx = 0; idx < coef.size(); ++idx) {
-            const auto b =
-                para.b_theta *
-                (1. +
-                 std::pow(para.shat * (idx * cell_width - para.length), 2));
-            coef[idx] = 1. / (((2. * para.tau / para.beta_e) * b) * cell_width);
+            const auto eta = idx * cell_width - para.length;
+            const auto b = para.bi(eta);
+            const auto coefficient =
+                (2. * para.tau / para.beta_e) * b +
+                (para.mass_ratio + flr_gamma0[idx]);
+            coef[idx] = 1. / (coefficient * cell_width);
         }
         return coef;
     }
@@ -737,59 +737,55 @@ struct Integrator {
 
 namespace util {
 
-auto calculate_omega(const auto& stats, auto dt) {
-    std::size_t n = stats.size() / 2;
-    // take the second half of log of norm
-    double t = 0;
-#ifdef EMME_USE_VIEWS
-    auto norm_log_view =
-        stats | std::views::drop(n) | std::views::elements<2> |
-        std::views::transform([](auto v) { return std::log(v); });
-    auto [weighted_sum, sum] = std::accumulate(
-        norm_log_view.begin(), norm_log_view.end(), std::pair<double, double>{},
-        [&t, dt](auto acc, auto val) mutable {
-            auto [weighted_sum, sum] = acc;
-            t += dt;
-            return std::make_pair(weighted_sum + val * t, sum + val);
-        });
-#else
-    double weighted_sum{};
-    double sum{};
-    for (std::size_t i = n; i < stats.size(); ++i) {
-        auto val = std::log(std::get<2>(stats[i]));
-        weighted_sum += val * t;
-        sum += val;
-        t += dt;
-    }
-#endif
-    auto gamma = 6 * (2 * weighted_sum - dt * sum * (n + 1)) /
-                 (dt * dt * n * (n * n - 1));
-    std::vector<double> max_pts;
-#ifdef EMME_USE_VIEWS
-    auto real_log_view =
-        stats | std::views::drop(n) | std::views::elements<0> |
-        std::views::transform([](auto v) { return std::log(std::abs(v)); });
-#else
-    std::vector<double> real_log_view;
-    real_log_view.reserve(stats.size() - n);
-    for (std::size_t i = n; i < stats.size(); ++i) {
-        real_log_view.push_back(std::log(std::abs(std::get<0>(stats[i]))));
-    }
-#endif
-    for (std::size_t i = 1; i < real_log_view.size() - 1; ++i) {
-        if (real_log_view[i] > real_log_view[i - 1] &&
-            real_log_view[i] > real_log_view[i + 1]) {
-            max_pts.push_back(i * dt);
+auto calculate_omega(const auto& diagnostics, auto dt) {
+    const std::size_t begin = diagnostics.size() / 2;
+    std::vector<double> times;
+    std::vector<double> log_amplitudes;
+    std::vector<double> phases;
+    times.reserve(diagnostics.size() - begin);
+    log_amplitudes.reserve(diagnostics.size() - begin);
+    phases.reserve(diagnostics.size() - begin);
+
+    double phase_offset = 0;
+    double prev_phase = 0;
+    bool is_first = true;
+    for (std::size_t idx = begin; idx < diagnostics.size(); ++idx) {
+        const auto& signal = diagnostics[idx];
+        const auto amplitude = std::abs(signal);
+        if (amplitude <= 0) { continue; }
+
+        auto phase = std::arg(signal);
+        if (!is_first) {
+            auto delta_phase = phase - prev_phase;
+            if (delta_phase > std::numbers::pi) {
+                phase_offset -= 2. * std::numbers::pi;
+            } else if (delta_phase < -std::numbers::pi) {
+                phase_offset += 2. * std::numbers::pi;
+            }
         }
+        is_first = false;
+        prev_phase = phase;
+
+        times.push_back((idx - begin) * dt);
+        log_amplitudes.push_back(std::log(amplitude));
+        phases.push_back(phase + phase_offset);
     }
 
-    decltype(dt) omega = 0;
-    if (max_pts.size() > 1) {
-        // FIXME: Sign of real frequency is not accounted for properly, consider
-        // using FFT here
-        omega = std::numbers::pi * (max_pts.size() - 1) /
-                (max_pts.back() - max_pts.front());
-    }
+    auto linear_fit_slope = [](const auto& xs, const auto& ys) {
+        if (xs.size() < 2) { return typename std::remove_cvref_t<decltype(xs)>::value_type{}; }
+        const auto mean_x = std::accumulate(xs.begin(), xs.end(), 0.0) / xs.size();
+        const auto mean_y = std::accumulate(ys.begin(), ys.end(), 0.0) / ys.size();
+        double num{};
+        double den{};
+        for (std::size_t idx = 0; idx < xs.size(); ++idx) {
+            num += (xs[idx] - mean_x) * (ys[idx] - mean_y);
+            den += (xs[idx] - mean_x) * (xs[idx] - mean_x);
+        }
+        return den > 0 ? num / den : 0.0;
+    };
+
+    const auto gamma = linear_fit_slope(times, log_amplitudes);
+    const auto omega = linear_fit_slope(times, phases);
     return std::complex<decltype(dt)>{omega, gamma};
 }
 

@@ -1,4 +1,4 @@
-# PIC Algorithm Notes
+\# PIC Algorithm Notes
 
 This note documents the equations actually implemented by the PIC solver in
 `include/solver_pic.h` and `src/Parameters.cpp`. SI units throughout.
@@ -71,8 +71,8 @@ These are filled by species in `solver_pic.h:319-332`:
 
 | field                           | ion           | electron        |
 |---------------------------------|---------------|-----------------|
-| `density_field_scale`           | 1             | 1/τ             |
-| `parallel_current_field_scale`  | 1             | v_ti/(τ v_te)   |
+| `density_field_scale`           | 1             | 1               |
+| `parallel_current_field_scale`  | 1             | 1               |
 | `magnetic_drift_frequency_scale`| 1             | ω*_e/ω*_i = -τ  |
 | `diamagnetic_frequency_base`    | ω*_i          | ω*_e            |
 | `eta_gradient`                  | η_i           | η_e             |
@@ -121,12 +121,25 @@ with `ω_dv = (v∥² + ½v⊥²)/(2 v_ts²)`.
 
 ### 4a. Weight equation, drift-centre form (`drift_center_transformation_switch=true`)
 
-For each marker, `solver_pic.h:143-149`:
+For each marker, the code first forms the ion-normalized field response
+
+```text
+δχ_code = e (δφ - v∥ δA∥) / T_i
+```
+
+Then the species-specific field entering the weight equation is
+
+```text
+δχ_s = δχ_code                      (ions)
+δχ_s = δχ_code / τ                  (electrons, since τ = T_e/T_i)
+```
+
+so `solver_pic.h:143-149` is applied to `δχ_s` and `∂_η δχ_s`:
 
 ```
 dw/dt = p_weight · T_dc*
-        · { i · [ω_*s - ω_d ω_dv] · J0 · δχ
-            - (v∥ / qR) · [J0 · ∂_η δχ + dJ0 · δχ] }
+        · { i · [ω_*s - ω_d ω_dv] · J0 · δχ_s
+            - (v∥ / qR) · [J0 · ∂_η δχ_s + dJ0 · δχ_s] }
 ```
 
 with `δχ = δφ - (v∥/v_ti) δa∥` evaluated by linear interpolation on the
@@ -139,8 +152,8 @@ shape function (`solver_pic.h:528-542`).
 
 ```
 dw/dt = -i · w · ω_d · ω_dv
-        + p_weight · { i · [ω_*s - ω_d ω_dv] · J0 · δχ
-                       - (v∥ / qR) · [J0 · ∂_η δχ + dJ0 · δχ] }
+        + p_weight · { i · [ω_*s - ω_d ω_dv] · J0 · δχ_s
+                       - (v∥ / qR) · [J0 · ∂_η δχ_s + dJ0 · δχ_s] }
 ```
 
 ## 5. Field equations
@@ -154,13 +167,18 @@ den  = J0 · w · T_dc            if drift-centre on, else J0 · w
 ĵ∥_s  ← parallel_scale_s · (v∥ / v_ti) · den
 ```
 
+For kinetic electrons, `den` already carries the electron response through the
+electron-normalized pusher (`δχ_e = δχ_code / τ`), so the density operator does
+not introduce another `1/τ` factor. In the PIC sign convention used here, the
+electron sign is carried by `w_e` itself.
+
 The code keeps `v_ti` in the explicit deposit formula for **all** species
-(`solver_pic.h:404`), but the electron prefactor is reduced so that the net
-electron current scales like `(v∥/v_te)/τ`:
+(`solver_pic.h:404`), and `den` already represents the electron kinetic
+response, so there is no extra temperature prefactor in the current operator:
 
 ```
-parallel_current_field_scale,e = v_ti / (τ v_te)
-=> ĵ∥,e = (v∥ / v_te) · den / τ
+parallel_current_field_scale,e = 1
+=> ĵ∥,e = (v∥ / v_ti) · den
 ```
 
 This correction is required for the kinetic-electron benchmark to remain
@@ -181,7 +199,7 @@ Drift-kinetic-electron model (`kinetic_electron=true`):
 
 ```
 (1 - Γ₀(b_i)) · δφ̂(η_i) · Δη  =  Σ_p [J0_i w_i δ_{si=ion}
-                                       + (1/τ) · w_e δ_{si=elec}]
+                                       + w_e δ_{si=elec}]
                                   · S_i(η_p)
 ```
 
@@ -193,9 +211,9 @@ with `Γ₀(b) = I₀(b) e^{-b}` and `b(η_i) = b_θ (1 + (ŝ η_i)²)`
 For `beta_e ≠ 0`:
 
 ```
-(2 τ / β_e) · b(η_i) · δa∥(η_i) · Δη
+-(2 τ / β_e) · b(η_i) · δa∥(η_i) · Δη
    =  Σ_p (v∥/v_ti) · J0_p w_p · S_i(η_p)         (ions, scale = 1)
-    + Σ_p (v∥/v_te) · w_p / τ · S_i(η_p)          (electrons, no FLR)
+    + Σ_p (v∥/v_ti) · w_p · S_i(η_p)              (electrons, no FLR)
 ```
 
 The local Fourier interpretation is `k_⊥² δA∥ = μ₀ δJ∥` with
@@ -238,12 +256,11 @@ concatenated when EM (`solver_pic.h:233-242`).
    implicit electron parallel motion, or a reduced electron mass ratio for
    benchmarking.
 
-2. **Electron parallel-current normalization.** A benchmark isolation study
-   showed that the runaway in the kinetic-electron branch came from using the
-   ion normalization `v∥/v_ti` directly in the electron current deposit.
-   The code now corrects this with
-   `parallel_current_field_scale,e = v_ti / (τ v_te)`, so the effective
-   electron contribution is `(v∥/v_te)/τ` in Ampère's law.
+2. **Electron parallel-current normalization.** The current deposit uses the
+   common explicit factor `v∥/v_ti` for all species. Since the electron weight
+   already carries the electron response through the kinetic equation, the
+   current operator should not add an extra `1/τ` factor. Using `v_ti/v_te`
+   or `1/τ` here would undercount the electron current.
 
 3. **Electron diamagnetic / drift scaling.** `ω*_e = -τ ω*_i` and
    `magnetic_drift_frequency_scale_e = -τ` are taken directly from

@@ -92,6 +92,13 @@ double Parameters::g_integration_f(double eta) const {
     // (1 - shat) * epsilon_r*eta / q / q;. Maybe add alpha somehow in this term
 }
 
+double Parameters::g_function(double eta) const {
+    return std::cos(eta) +
+           (shat * (eta - theta) - alpha * std::sin(eta)) * std::sin(eta) -
+           (1 - shat) * q * epsilon_r /
+               std::pow(std::pow(epsilon_r, 2) + std::pow(q, 2), 1.5);
+}
+
 double Parameters::beta_1(double eta, double eta_p) const {
     return (q * R) / vt * (omega_d_bar) *
            (g_integration_f(eta) - g_integration_f(eta_p));
@@ -400,6 +407,12 @@ double Stellarator::g_integration_f(double eta) const {
             (1 + lh - mh * q));
 }
 
+double Stellarator::g_function(double eta) const {
+    const auto step = 1.e-5 * std::max(1.0, std::abs(eta));
+    return (g_integration_f(eta + step) - g_integration_f(eta - step)) /
+           (2. * step);
+}
+
 Cylinder::Cylinder(const util::json::Value& input)
     : Parameters(input), shat_coeff(calculateAverageValue(shat)) {
     std::cout << shat_coeff << std::endl;
@@ -408,6 +421,8 @@ Cylinder::Cylinder(const util::json::Value& input)
 double Cylinder::g_integration_f(double eta) const {
     return eta * shat_coeff;
 }
+
+double Cylinder::g_function(double) const { return shat_coeff; }
 
 double TaylorMagneticDrift::g_integration_f(double eta) const {
     // return eta + 1. / 6. * (-1. + 2. * shat - 2. * alpha) * std::pow(eta, 3);
@@ -443,6 +458,35 @@ double TaylorMagneticDrift::g_integration_f(double eta) const {
                          80 * alpha * shat + 40 * std::pow(shat, 2))));
 }
 
+double TaylorMagneticDrift::g_function(double eta) const {
+    const auto a =
+        (-31 - 96 * alpha - 168 * std::pow(alpha, 2) -
+         560 * std::pow(alpha, 3) + 186 * shat + 672 * alpha * shat +
+         1680 * std::pow(alpha, 2) * shat - 504 * std::pow(shat, 2) -
+         1680 * alpha * std::pow(shat, 2) + 560 * std::pow(shat, 3)) /
+        (42. * (7 + 16 * alpha + 40 * std::pow(alpha, 2) - 28 * shat -
+                80 * alpha * shat + 40 * std::pow(shat, 2)));
+    const auto b =
+        (3 + 19 * alpha + 56 * std::pow(alpha, 2) - 18 * shat -
+         84 * alpha * shat + 28 * std::pow(shat, 2)) /
+        (7. * (7 + 16 * alpha + 40 * std::pow(alpha, 2) - 28 * shat -
+               80 * alpha * shat + 40 * std::pow(shat, 2)));
+    const auto c =
+        (11 - 4 * alpha + 704 * std::pow(alpha, 2) - 88 * shat -
+         584 * alpha * shat + 216 * std::pow(shat, 2)) /
+        (840. * (7 + 16 * alpha + 40 * std::pow(alpha, 2) - 28 * shat -
+                 80 * alpha * shat + 40 * std::pow(shat, 2)));
+    const auto numerator = eta + a * std::pow(eta, 3);
+    const auto numerator_derivative = 1. + 3. * a * std::pow(eta, 2);
+    const auto denominator = 1. + b * std::pow(eta, 2) + c * std::pow(eta, 4);
+    const auto denominator_derivative = 2. * b * eta + 4. * c * std::pow(eta, 3);
+    return (numerator_derivative * denominator -
+            numerator * denominator_derivative) /
+           std::pow(denominator, 2);
+}
+
 double CylinderOld::g_integration_f(double eta) const {
     return eta;
 }
+
+double CylinderOld::g_function(double) const { return 1.; }

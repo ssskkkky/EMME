@@ -47,6 +47,7 @@ struct Parameters {
     double electron_thermal_speed;
     virtual void parameterInit();
     virtual double g_integration_f(double eta) const;
+    virtual double g_function(double eta) const;
     virtual double beta_1(double eta, double eta_p) const;
     double beta_1_e(double eta, double eta_p) const;
     virtual double bi(double eta) const;
@@ -86,6 +87,7 @@ struct Stellarator : public Parameters {
     double curvature_aver;
     double bi(double eta) const override;
     double g_integration_f(double eta) const override;
+    double g_function(double eta) const override;
     double sigma_f(double eta) const;
     void parameterInit() override;
 
@@ -99,16 +101,19 @@ struct Cylinder : public Parameters {
     Cylinder(const util::json::Value&);
     double shat_coeff;
     double g_integration_f(double eta) const override;
+    double g_function(double eta) const override;
 };
 
 struct CylinderOld : public Parameters {
     using Parameters::Parameters;
     double g_integration_f(double eta) const override;
+    double g_function(double eta) const override;
 };
 
 struct TaylorMagneticDrift : public Parameters {
     using Parameters::Parameters;
     double g_integration_f(double eta) const override;
+    double g_function(double eta) const override;
 };
 
 static_assert(std::is_trivially_destructible_v<Parameters>,

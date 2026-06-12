@@ -7,6 +7,7 @@ import math
 import struct
 import sys
 import tkinter as tk
+import tkinter.font as tkfont
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -105,15 +106,6 @@ class LinePlot(ttk.Frame):
         self.canvas.delete("all")
         width = max(self.canvas.winfo_width(), 700)
         height = max(self.canvas.winfo_height(), 260)
-        margin_left = 56
-        margin_right = 18
-        margin_top = 14
-        margin_bottom = 28
-        plot_w = width - margin_left - margin_right
-        plot_h = height - margin_top - margin_bottom
-        if plot_w <= 0 or plot_h <= 0:
-            return
-
         if not x_values or not series or all(not values for values in series):
             self.canvas.create_text(
                 width / 2,
@@ -154,6 +146,19 @@ class LinePlot(ttk.Frame):
             min_y -= pad
             max_y += pad
 
+        tick_font = tkfont.nametofont("TkDefaultFont")
+        y_tick_labels = [f"{max_y - (max_y - min_y) * tick / 4:.3g}" for tick in range(5)]
+        x_tick_labels = [f"{min_x + (max_x - min_x) * tick / 4:.3g}" for tick in range(5)]
+
+        margin_left = max(72, max(tick_font.measure(label) for label in y_tick_labels) + 16)
+        margin_right = 24
+        margin_top = 18
+        margin_bottom = max(42, tick_font.metrics("linespace") + 20)
+        plot_w = width - margin_left - margin_right
+        plot_h = height - margin_top - margin_bottom
+        if plot_w <= 0 or plot_h <= 0:
+            return
+
         self.canvas.create_rectangle(
             margin_left,
             margin_top,
@@ -165,14 +170,17 @@ class LinePlot(ttk.Frame):
         for tick in range(5):
             y = margin_top + plot_h * tick / 4
             self.canvas.create_line(margin_left, y, margin_left + plot_w, y, fill="#f0f0f0")
-            value = max_y - (max_y - min_y) * tick / 4
-            self.canvas.create_text(margin_left - 8, y, text=f"{value:.3g}", anchor="e")
+            self.canvas.create_text(margin_left - 8, y, text=y_tick_labels[tick], anchor="e")
 
         for tick in range(5):
             x = margin_left + plot_w * tick / 4
             self.canvas.create_line(x, margin_top, x, margin_top + plot_h, fill="#f6f6f6")
-            value = min_x + (max_x - min_x) * tick / 4
-            self.canvas.create_text(x, margin_top + plot_h + 14, text=f"{value:.3g}")
+            self.canvas.create_text(
+                x,
+                margin_top + plot_h + 12,
+                text=x_tick_labels[tick],
+                anchor="n",
+            )
 
         def to_canvas(x_value, y_value):
             x = margin_left + (x_value - min_x) / (max_x - min_x) * plot_w
